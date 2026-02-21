@@ -16,6 +16,12 @@ Phase 2.6: Rhythmic presets with 5 curated oscillation patterns
 Phase 2.7: Attractor visualization prompt generation
     - 7 discovered/curated attractor presets from Tier 4D analysis
 
+Decomposition (inverse pipeline):
+    - decompose_geomorph_from_description: text → 5D coordinates (Layer 2, 0 tokens)
+    - validate_geomorph_decomposition: round-trip fidelity test
+    - Algorithm: keyword matching against 6 visual types → softmax blend → coordinates
+    - Completes round-trip: coordinates → prompt → image → description → coordinates
+
 Complements Powers of Ten at the geographic-to-continental scale range.
 Complements Patina & Weathering by operating at landscape scale rather
 than material/object scale — same erosion physics, different orders
@@ -28,6 +34,7 @@ coastal processes, volcanology, and structural geology.
 from fastmcp import FastMCP
 import json
 import math
+import re
 from typing import Dict, List, Any, Optional
 
 mcp = FastMCP("Geomorphology")
@@ -1028,6 +1035,265 @@ def generate_geomorph_sequence_prompts(
 
 
 # ============================================================================
+# AESTHETIC DECOMPOSITION — inverse pipeline (Layer 2, 0 tokens)
+# ============================================================================
+# Text description → 5D geomorphic coordinates.
+# Completes the round-trip:
+#   coordinates → prompt → image → description → coordinates
+#                                                 ↑ THIS SECTION
+#
+# Algorithm: tokenize description → score each of 6 visual types by
+# keyword/optical/color matching → softmax blend → weighted coordinate average.
+# Confidence = how much geomorphic vocabulary is present (NOT image quality).
+
+_DECOMPOSE_STOP_WORDS = frozenset({
+    'a', 'an', 'the', 'in', 'on', 'at', 'to', 'of', 'for', 'with',
+    'by', 'from', 'and', 'or', 'but', 'as', 'is', 'are', 'was', 'were',
+    'be', 'been', 'being', 'has', 'have', 'had', 'do', 'does', 'did',
+    'no', 'not', 'all', 'its', 'this', 'that', 'into', 'over',
+})
+
+# Tuning constants
+_DEC_SUBSTR_WEIGHT = 1.0       # Full fragment found as substring
+_DEC_WORD_WEIGHT = 0.3         # Individual word overlap
+_DEC_OPTICAL_WEIGHT = 0.5      # Optical property value match
+_DEC_COLOR_WEIGHT = 0.4        # Color association match
+_DEC_SOFTMAX_TEMP = 1.5        # Higher = more uniform blending
+_DEC_MIN_CONFIDENCE = 0.05     # Below this → domain not detected
+
+
+def _decompose_tokenize(text: str):
+    """Tokenize to (word_set, lowered_full_text)."""
+    lower = text.lower()
+    words = set(re.findall(r'[a-z]+(?:-[a-z]+)*', lower))
+    return words, lower
+
+
+def _decompose_extract_fragments(keyword: str) -> List[str]:
+    """Extract matchable sub-phrases via sliding window (2-4 words)."""
+    words = keyword.lower().split()
+    frags = []
+    if len(words) >= 3:
+        frags.append(keyword.lower())
+    for ws in [4, 3, 2]:
+        for i in range(len(words) - ws + 1):
+            frag = ' '.join(words[i:i + ws])
+            content = [w for w in words[i:i + ws]
+                       if len(w) > 3 and w not in _DECOMPOSE_STOP_WORDS]
+            if content:
+                frags.append(frag)
+    return frags
+
+
+def _decompose_score_visual_type(
+    vtype_data: dict, words: set, full_text: str,
+) -> tuple:
+    """Score one visual type against description. Returns (score, matched_fragments)."""
+    score = 0.0
+    matched = []
+
+    # Keyword fragment matching
+    for kw in vtype_data.get("keywords", []):
+        frags = _decompose_extract_fragments(kw)
+        best_s, best_f = 0.0, None
+        for frag in frags:
+            if frag in full_text:
+                if _DEC_SUBSTR_WEIGHT > best_s:
+                    best_s, best_f = _DEC_SUBSTR_WEIGHT, frag
+            else:
+                fw = set(frag.split()) - _DECOMPOSE_STOP_WORDS
+                if fw:
+                    overlap = len(fw & words) / len(fw)
+                    ws = overlap * _DEC_WORD_WEIGHT
+                    if ws > best_s:
+                        best_s, best_f = ws, frag
+        if best_f and best_s > 0:
+            score += best_s
+            matched.append(best_f)
+
+    # Optical property matching
+    for pn, pv in vtype_data.get("optical", {}).items():
+        pw = set(pv.lower().replace('_', ' ').split())
+        po = len(pw & words)
+        if po > 0:
+            score += _DEC_OPTICAL_WEIGHT * (po / len(pw))
+            matched.append(f"optical:{pv}")
+
+    # Color association matching
+    for color in vtype_data.get("color_associations", []):
+        cl = color.lower()
+        if cl in full_text:
+            score += _DEC_COLOR_WEIGHT
+            matched.append(f"color:{color}")
+        else:
+            cw = set(cl.split()) - _DECOMPOSE_STOP_WORDS
+            if cw:
+                co = len(cw & words)
+                if co > 0:
+                    score += _DEC_COLOR_WEIGHT * 0.5 * (co / len(cw))
+
+    return score, matched
+
+
+def _decompose_softmax(scores: Dict[str, float]) -> Dict[str, float]:
+    """Softmax with temperature over visual type scores."""
+    if not scores or max(scores.values()) == 0:
+        n = len(scores)
+        return {k: 1.0 / n for k in scores} if n > 0 else {}
+    mx = max(scores.values())
+    exps = {k: math.exp((v - mx) / _DEC_SOFTMAX_TEMP) for k, v in scores.items()}
+    total = sum(exps.values())
+    return {k: v / total for k, v in exps.items()}
+
+
+def _decompose_blend(weights: Dict[str, float]) -> Dict[str, float]:
+    """Weighted average of visual type centers → 5D coordinates."""
+    result = {p: 0.0 for p in GEOMORPH_PARAMETER_NAMES}
+    for vid, vd in GEOMORPH_VISUAL_TYPES.items():
+        w = weights.get(vid, 0)
+        if w > 0:
+            for p in GEOMORPH_PARAMETER_NAMES:
+                result[p] += w * vd["center"].get(p, 0)
+    return result
+
+
+@mcp.tool()
+def decompose_geomorph_from_description(description: str) -> str:
+    """Decompose text description into 5D geomorphic coordinates. Layer 2 (0 tokens).
+
+    Inverse of the generative pipeline: text → coordinates.
+    Uses keyword matching against the 6 visual vocabulary types
+    (sculptured_vertical, flowing_depositional, wave_carved,
+    dissolving_chemical, wind_sculpted, frozen_glacial).
+
+    Confidence measures how much geomorphic vocabulary is present,
+    NOT image quality. A non-landscape description gets low confidence.
+
+    Args:
+        description: Image description text (from Claude vision,
+                     user text, or any aesthetic description).
+
+    Returns:
+        JSON with coordinates, confidence, nearest_type,
+        matched_fragments, type_scores, type_weights.
+    """
+    words, full_text = _decompose_tokenize(description)
+
+    type_scores = {}
+    all_matched = []
+    optical_matches = {}
+
+    for vid, vd in GEOMORPH_VISUAL_TYPES.items():
+        score, matched = _decompose_score_visual_type(vd, words, full_text)
+        type_scores[vid] = score
+        all_matched.extend(matched)
+        for m in matched:
+            if m.startswith("optical:"):
+                val = m.split(":", 1)[1]
+                for pn, pv in vd.get("optical", {}).items():
+                    if pv == val:
+                        optical_matches[pn] = val
+
+    color_matches = [m.split(":", 1)[1] for m in all_matched if m.startswith("color:")]
+
+    # Confidence
+    max_score = max(type_scores.values()) if type_scores else 0
+    first_vt = next(iter(GEOMORPH_VISUAL_TYPES.values()), {})
+    max_possible = (len(first_vt.get("keywords", [])) * _DEC_SUBSTR_WEIGHT
+                    + 3 * _DEC_OPTICAL_WEIGHT + 4 * _DEC_COLOR_WEIGHT)
+    confidence = min(1.0, max_score / max_possible) if max_possible > 0 else 0.0
+
+    if confidence < _DEC_MIN_CONFIDENCE:
+        return json.dumps({
+            "domain_id": "geomorphology",
+            "coordinates": {p: 0.5 for p in GEOMORPH_PARAMETER_NAMES},
+            "confidence": 0.0,
+            "nearest_type": "",
+            "nearest_type_distance": None,
+            "type_scores": {k: round(v, 3) for k, v in type_scores.items()},
+            "type_weights": {},
+            "matched_fragments": [],
+            "optical_match": {},
+            "color_matches": [],
+            "note": "Geomorphic vocabulary not detected in description",
+        }, indent=2)
+
+    # Blend
+    weights = _decompose_softmax(type_scores)
+    coordinates = _decompose_blend(weights)
+
+    # Nearest type
+    nearest = max(type_scores, key=type_scores.get)
+    nc = GEOMORPH_VISUAL_TYPES[nearest]["center"]
+    ndist = math.sqrt(sum((coordinates[p] - nc.get(p, 0)) ** 2
+                          for p in GEOMORPH_PARAMETER_NAMES))
+
+    unique_frags = list(dict.fromkeys(
+        m for m in all_matched if not m.startswith(("optical:", "color:"))
+    ))
+
+    return json.dumps({
+        "domain_id": "geomorphology",
+        "coordinates": {k: round(v, 4) for k, v in coordinates.items()},
+        "confidence": round(confidence, 4),
+        "nearest_type": nearest,
+        "nearest_type_distance": round(ndist, 4),
+        "type_scores": {k: round(v, 3) for k, v in type_scores.items()},
+        "type_weights": {k: round(v, 4) for k, v in weights.items()},
+        "matched_fragments": unique_frags,
+        "optical_match": optical_matches,
+        "color_matches": color_matches,
+    }, indent=2)
+
+
+@mcp.tool()
+def validate_geomorph_decomposition() -> str:
+    """Round-trip fidelity test for decomposition. Layer 2 (0 tokens).
+
+    For each visual type: takes its own keywords as the description,
+    decomposes them back to coordinates, and measures reconstruction
+    error against the original center.
+
+    If the decomposer can't recover coordinates from the keywords
+    that DEFINE the type, it can't handle real descriptions either.
+
+    Returns:
+        JSON with per-type accuracy, reconstruction error, and summary.
+    """
+    results = []
+    for vid, vd in GEOMORPH_VISUAL_TYPES.items():
+        desc = ". ".join(vd["keywords"])
+        raw = json.loads(decompose_geomorph_from_description(desc))
+        coords = raw["coordinates"]
+        center = vd["center"]
+        param_errors = {}
+        for p in GEOMORPH_PARAMETER_NAMES:
+            param_errors[p] = abs(center.get(p, 0) - coords.get(p, 0))
+        recon_err = sum(param_errors.values()) / len(param_errors)
+        results.append({
+            "type_id": vid,
+            "confidence": raw["confidence"],
+            "nearest_type": raw["nearest_type"],
+            "correct_nearest": raw["nearest_type"] == vid,
+            "reconstruction_error": round(recon_err, 4),
+            "param_errors": {k: round(v, 4) for k, v in param_errors.items()},
+            "matched_count": len(raw["matched_fragments"]),
+        })
+
+    correct = sum(1 for r in results if r["correct_nearest"])
+    avg_err = sum(r["reconstruction_error"] for r in results) / len(results)
+
+    return json.dumps({
+        "domain_id": "geomorphology",
+        "total_types": len(results),
+        "correct_nearest_count": correct,
+        "nearest_accuracy": round(correct / len(results), 3),
+        "mean_reconstruction_error": round(avg_err, 4),
+        "per_type_results": results,
+    }, indent=2)
+
+
+# ============================================================================
 # DOMAIN REGISTRY + SERVER INFO
 # ============================================================================
 
@@ -1056,7 +1322,7 @@ def get_server_info() -> str:
     """Get information about the Geomorphology MCP server."""
     return json.dumps({
         "name": "Geomorphology MCP",
-        "version": "1.0.0-phase2.7+tier4d",
+        "version": "1.1.0-phase2.7+decompose",
         "architecture": "three_layer_olog",
         "description": (
             "Landform process and terrain composition at landscape scale. "
@@ -1080,6 +1346,13 @@ def get_server_info() -> str:
             "prompt_modes": ["composite", "split_view", "sequence"],
         },
         "scale_range": "landscape to continental (10² to 10⁷ m)",
+        "decomposition": {
+            "description": "Inverse pipeline: text description → 5D geomorphic coordinates",
+            "tools": ["decompose_geomorph_from_description", "validate_geomorph_decomposition"],
+            "visual_types_used": len(GEOMORPH_VISUAL_TYPES),
+            "algorithm": "keyword/optical/color matching → softmax blend → weighted coordinate average",
+            "cost": "0 tokens (Layer 2 deterministic)",
+        },
         "cost_model": "0 tokens Layers 1-2, creative synthesis at Layer 3",
     }, indent=2)
 
